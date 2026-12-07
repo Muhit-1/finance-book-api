@@ -1,0 +1,28 @@
+node_modules
+dist
+.git
+.gitignore
+# Secrets and local data must never enter an image layer.
+.env
+.env.*
+!.env.example
+storage
+*.tsbuildinfo
+# Regenerated inside the build by `prisma generate`.
+src/generated
+# Not needed to build or run.
+test
+coverage
+*.log
+.vscode
+.idea
+Dockerfile
+.dockerignore
+README.md
+vitest.config.ts
+vitest.config.e2e.ts
+.prettierrc
+oxlint.json
+docs
+docker-compose.yml
+scripts

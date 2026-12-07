@@ -1,0 +1,784 @@
+// Prisma schema for Finance Books
+// Account data is modeled as double-entry (Transaction -> Line[]) from day one,
+// even though Phase 1's UI only shows a simple money-in/money-out list.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+enum CategoryType {
+  INCOME
+  EXPENSE
+}
+
+enum LineDirection {
+  DEBIT
+  CREDIT
+}
+
+enum InvoiceStatus {
+  DRAFT
+  SENT
+  PAID
+  OVERDUE
+  CANCELLED
+}
+
+enum DataTableKind {
+  TABLE // a table the user made (or a template)
+  LEDGER // the Cash book: backed by accounts / transactions
+  DOCUMENT // Invoices: backed by the invoice module
+}
+
+enum DataFieldType {
+  TEXT
+  NUMBER
+  MONEY
+  DATE
+  CHOICE
+  TICK
+  AUTO
+  LINK
+  LOOKUP
+  ROLLUP
+  FORMULA
+}
+
+// What a person may do in the admin panel (web only). USER = nothing. SUPER_ADMIN is made only from the server terminal.
+enum UserRole {
+  USER
+  ADMIN
+  SUPER_ADMIN
+}
+
+enum TicketCategory {
+  BUG
+  ACCOUNT
+  QUESTION
+  FEATURE
+  OTHER
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  WAITING_USER
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum MessageAuthorKind {
+  USER
+  STAFF
+  SYSTEM
+}
+
+enum AccessScope {
+  BUSINESS
+  TABLE
+}
+
+enum AccessPermission {
+  VIEW
+  EDIT
+}
+
+// A person who can log in, with email and password.
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String // bcrypt
+  name         String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Admin panel. Everyone is a plain USER until promoted.
+  role             UserRole            @default(USER)
+  // set = the account is deactivated: no sign-in, no refresh, no push (data is kept)
+  disabledAt       DateTime?
+  disabledReason   String?             @db.VarChar(200)
+  disabledById     String?             @db.VarChar(191)
+  lastLoginAt      DateTime?
+  lastSeenAt       DateTime?
+  signupPlatform   String?             @db.VarChar(10)
+  // access tokens issued before this moment stop working (instant "sign out everywhere")
+  tokensValidAfter DateTime?
+  businesses       Business[]          @relation("BusinessOwner")
+  accessGrants     AccessGrant[]       @relation("Grantee")
+  refreshTokens    RefreshToken[]
+  idempotencyKeys  IdempotencyKey[]
+  deviceTokens     DeviceToken[]
+  businessStates   BusinessUserState[]
+  usageDays        UsageDay[]
+  tableOpens       TableOpenStat[]
+
+  @@index([role])
+  @@index([lastSeenAt])
+  @@index([disabledAt])
+  @@index([createdAt])
+  @@map("users")
+}
+
+// One of the owner's businesses.
+// Also carries the sender profile shown on generated invoices.
+model Business {
+  id      String @id @default(cuid())
+  ownerId String
+  owner   User   @relation("BusinessOwner", fields: [ownerId], references: [id])
+
+  name     String
+  currency String @default("BDT")
+
+  // Invoice sender profile (Section 4 of the invoice template mapping).
+  logoUrl           String?   @db.Text // may hold a base64 data URI for an uploaded logo
+  address           String?   @db.Text
+  contactEmail      String?
+  website           String?
+  bankAccountName   String?
+  bankAccountNumber String?
+  bankRoutingNumber String?
+  bankSwiftCode     String?
+  bankBranch        String?
+  defaultTerms      String?   @db.Text // default Terms & Conditions text, overridable per invoice
+  // ISO 3166 country code ("BD"). Null on businesses made before this existed,
+  // which are treated as Bangladesh (phone numbers get their leading 0 back).
+  country           String?   @db.VarChar(2)
+  // Whether invoices post to the Cash book: {invoices:{on,when[]}}. Null = the default (off). Validated strictly
+  // by the server (see posting/posting-config.ts). Every other table posts through its own PostingRule.
+  postingConfig     Json?
+  // Books closed up to (not including) this day: nothing dated before it can be added, changed or removed.
+  lockedBefore      DateTime? @db.Date
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  categories    Category[]
+  transactions  Transaction[]
+  accounts      Account[]
+  clients       Client[]
+  invoices      Invoice[]
+  accessGrants  AccessGrant[]
+  dataTables    DataTable[]
+  dataRows      DataRow[]
+  postingRules  PostingRule[]
+  auditEvents   AuditEvent[]
+  userStates    BusinessUserState[]
+  pendingShares PendingShare[]
+
+  @@map("businesses")
+}
+
+// One of a venture's books — a venture can keep several (e.g. "Cash",
+// "Bank") and each has its own independent set of transactions.
+model Account {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  name String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  transactions Transaction[]
+
+  @@map("accounts")
+}
+
+// A saved bill-to party for a business, reused across invoices.
+model Client {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  name    String
+  address String  @db.Text
+  email   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  invoices Invoice[]
+
+  @@map("clients")
+}
+
+// Income/expense grouping, editable per business.
+model Category {
+  id         String       @id @default(cuid())
+  businessId String
+  business   Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name       String
+  type       CategoryType
+  // Optional heading the category is listed under (e.g. "Overhead"); entries
+  // without one show under "Other". Plain text, not a separate table.
+  groupName  String?      @db.VarChar(60)
+  // Set on categories the system files entries under by itself ("Invoices (auto)").
+  // Locked: they cannot be renamed or deleted by hand.
+  systemKey  String?      @db.VarChar(30)
+
+  createdAt DateTime @default(now())
+
+  lines Line[]
+
+  @@map("categories")
+}
+
+// An account entry. Phase 1's UI shows this as a single money-in/money-out row;
+// underneath it is a debit/credit pair of Lines, so full double-entry views
+// (Phase 3) don't require a schema rewrite.
+model Transaction {
+  id           String   @id @default(cuid())
+  businessId   String
+  business     Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  accountId    String
+  account      Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  date         DateTime
+  memo         String?
+  // Who the money moved with — the vendor on a bill you paid (EXPENSE) or
+  // the client who paid you (INCOME). Free text, usually prefilled from a
+  // scanned/uploaded invoice (see InvoiceScanService.extractCounterparty).
+  counterparty String?
+
+  // The source document (invoice/receipt) the user uploaded when creating
+  // this entry via "Upload invoice" — kept so they can open it again later.
+  // All three are set together or not at all.
+  receiptFileReference String? // path on disk
+  receiptFileName      String? // original filename, for a friendly download name
+  receiptMimeType      String?
+
+  // Link to an outside proof (payment screenshot, receipt). https only —
+  // validated in the DTO; the web opens it with rel="noopener noreferrer".
+  proofUrl String? @db.Text
+
+  // How the amount was entered. Null = FIXED (every entry made before this
+  // existed). For the other types the server recomputes the amount from
+  // `amountInputs` (see common/calc.ts) and saves that, never the client's.
+  amountType   String? @db.VarChar(20)
+  amountInputs Json? // number[], the named boxes in order
+
+  // Rows added together by one paste or import share this id, so "Undo" can
+  // remove exactly that batch. Null for entries typed one by one.
+  importBatchId String? @db.VarChar(64)
+
+  // Set when this entry was posted by an invoice (by the posting settings). Owned by the invoice.
+  invoiceId String?  @unique
+  invoice   Invoice? @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+
+  // Set when a posting rule of a table made this entry (one entry per rule and row).
+  // Owned by the row: changed or removed only by changing the row or the rule.
+  ruleId String?
+  rule   PostingRule? @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  rowId  String?
+  row    DataRow?     @relation(fields: [rowId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  lines Line[]
+
+  @@unique([ruleId, rowId])
+  @@index([businessId, importBatchId])
+  @@map("transactions")
+}
+
+model Line {
+  id            String        @id @default(cuid())
+  transactionId String
+  transaction   Transaction   @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  categoryId    String?
+  category      Category?     @relation(fields: [categoryId], references: [id])
+  amount        Decimal       @db.Decimal(14, 2)
+  direction     LineDirection
+
+  @@map("lines")
+}
+
+// A generated invoice.
+model Invoice {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  clientId   String
+  client     Client   @relation(fields: [clientId], references: [id])
+
+  number    String // sequential per business, e.g. shown as "#20260812"
+  issueDate DateTime
+  terms     String // e.g. "Due end of the month"
+  dueDate   DateTime
+
+  subTotal Decimal       @db.Decimal(14, 2)
+  total    Decimal       @db.Decimal(14, 2)
+  status   InvoiceStatus @default(DRAFT)
+
+  fileReference String? // path of the PDF on disk
+
+  // The moment the invoice became PAID (cleared when it leaves PAID).
+  paidAt DateTime?
+
+  // When the owner's phones were told this invoice is overdue (once per invoice, see push/overdue-job.ts).
+  overdueNotifiedAt DateTime?
+
+  transaction Transaction?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  items InvoiceItem[]
+
+  @@unique([businessId, number])
+  @@map("invoices")
+}
+
+model InvoiceItem {
+  id          String  @id @default(cuid())
+  invoiceId   String
+  invoice     Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  position    Int
+  description String  @db.Text
+  quantity    Decimal @db.Decimal(10, 2)
+  rate        Decimal @db.Decimal(14, 2)
+  amount      Decimal @db.Decimal(14, 2)
+
+  @@map("invoice_items")
+}
+
+// A sharing permission: the owner grants another user time-limited,
+// scoped access to a whole business or a single table.
+model AccessGrant {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  granteeId  String
+  grantee    User     @relation("Grantee", fields: [granteeId], references: [id])
+
+  scope      AccessScope
+  tableName  String? // only set when scope = TABLE (the table's name when it was shared)
+  // the engine table a TABLE grant is for (VIEW: read its rows, EDIT: add / change / delete rows)
+  tableId    String?          @db.VarChar(191)
+  permission AccessPermission
+
+  expiresAt DateTime
+  revokedAt DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([businessId, tableId])
+  @@map("access_grants")
+}
+
+// A share made to an email address that has no account yet. It is turned into a real AccessGrant the first time that
+// address signs up. Keeps "who is registered" private: the owner gets the same answer
+// either way.
+model PendingShare {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  email      String   @db.VarChar(191)
+
+  scope      AccessScope
+  tableName  String?
+  tableId    String?          @db.VarChar(191)
+  permission AccessPermission
+
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([email])
+  @@index([businessId])
+  @@map("pending_shares")
+}
+
+// ---------------------------------------------------------------- table engine
+// Everything the user builds: tables, columns, rows, links, saved views, posting rules.
+// Rows keep their values as JSON keyed by column id; link columns live in RowLink only.
+
+model DataTable {
+  id            String        @id @default(cuid())
+  businessId    String
+  business      Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name          String        @db.VarChar(60)
+  kind          DataTableKind @default(TABLE)
+  color         String?       @db.VarChar(9)
+  position      Int           @default(0)
+  // next auto number for AUTO columns (never reused)
+  nextNumber    Int           @default(1)
+  // function rows and other per-table settings: { fnRows: [{ id, label, cells: { [fieldId]: { fn, formula? } } }], accountId? }
+  settings      Json?
+  templateKey   String?       @db.VarChar(40)
+  importBatchId String?       @db.VarChar(64)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  deletedAt     DateTime?
+
+  fields DataField[]
+  rows   DataRow[]
+  views  TableView[]
+  rules  PostingRule[]
+  opens  TableOpenStat[]
+
+  @@index([businessId, position])
+  @@map("data_tables")
+}
+
+model DataField {
+  id            String        @id @default(cuid())
+  tableId       String
+  table         DataTable     @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  name          String        @db.VarChar(60)
+  type          DataFieldType
+  // per type: CHOICE { options }, AUTO { prefix }, LINK { targetTableId, multiple },
+  // LOOKUP { linkFieldId, fieldId }, ROLLUP { sourceTableId, viaFieldId, fieldId, how }, FORMULA { formula }
+  config        Json?
+  position      Int           @default(0)
+  locked        Boolean       @default(false)
+  importBatchId String?       @db.VarChar(64)
+  createdAt     DateTime      @default(now())
+  deletedAt     DateTime?
+
+  links RowLink[]
+
+  @@index([tableId, position])
+  @@map("data_fields")
+}
+
+model DataRow {
+  id            String    @id @default(cuid())
+  tableId       String
+  table         DataTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  businessId    String
+  business      Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  // shown by AUTO columns; highest + 1 per table, never reused
+  number        Int
+  // where the row sits when it was inserted between two others (null = sorted by number); see rowSortKey
+  position      Float?
+  values        Json
+  // changes by 1 on every write: a stale editor is told "someone changed this row"
+  version       Int       @default(1)
+  importBatchId String?   @db.VarChar(64)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  deletedAt     DateTime?
+
+  outgoing     RowLink[]     @relation("LinkFrom")
+  incoming     RowLink[]     @relation("LinkTo")
+  transactions Transaction[]
+
+  @@index([tableId, deletedAt, number])
+  @@index([businessId, importBatchId])
+  @@map("data_rows")
+}
+
+model RowLink {
+  id        String    @id @default(cuid())
+  fieldId   String
+  field     DataField @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+  fromRowId String
+  from      DataRow   @relation("LinkFrom", fields: [fromRowId], references: [id], onDelete: Cascade)
+  toRowId   String
+  to        DataRow   @relation("LinkTo", fields: [toRowId], references: [id], onDelete: Cascade)
+
+  @@unique([fieldId, fromRowId, toRowId])
+  @@index([toRowId, fieldId])
+  @@map("row_links")
+}
+
+model TableView {
+  id        String    @id @default(cuid())
+  tableId   String
+  table     DataTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  // null = shared with everyone who can see the table; otherwise personal
+  userId    String?
+  name      String    @db.VarChar(60)
+  // { filters: [{ fieldId, op, value }], sort: { fieldId, dir } | null, hidden: [fieldId], order: [fieldId], widths: { fieldId: px } }
+  config    Json
+  position  Int       @default(0)
+  createdAt DateTime  @default(now())
+
+  @@index([tableId, position])
+  @@map("table_views")
+}
+
+model PostingRule {
+  id         String    @id @default(cuid())
+  businessId String
+  business   Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  tableId    String
+  table      DataTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  enabled    Boolean   @default(true)
+  // { amountFieldId, dateFieldId?, direction: "IN" | "OUT", conditions: [{ fieldId, op, value }], category, description }
+  config     Json
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  transactions Transaction[]
+
+  @@index([tableId])
+  @@map("posting_rules")
+}
+
+// Who did what, when. Kept after the thing it describes is gone (no foreign key to tables or rows),
+// so a deleted row still has its history.
+model AuditEvent {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  // the person, as they were called then
+  userId     String?  @db.VarChar(191)
+  actor      String?  @db.VarChar(120)
+  tableId    String?  @db.VarChar(191)
+  rowId      String?  @db.VarChar(191)
+  // row.create, row.update, row.delete, row.restore, table.create, ... (see audit/audit.service.ts)
+  action     String   @db.VarChar(40)
+  summary    String   @db.VarChar(300)
+  // { table?, changes?: [{ field, from, to }] }
+  detail     Json?
+  createdAt  DateTime @default(now())
+
+  @@index([businessId, createdAt])
+  @@index([rowId, createdAt])
+  @@index([tableId, createdAt])
+  @@map("audit_events")
+}
+
+// A signed-in phone (or other native client). The long-lived refresh token is only ever stored as a hash;
+// every use replaces it with a new one in the same `familyId`, and a token that is used twice revokes the
+// whole family (it was copied).
+model RefreshToken {
+  id           String    @id @default(cuid())
+  userId       String
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // sha256 of the token, hex
+  tokenHash    String    @unique @db.VarChar(64)
+  familyId     String    @db.VarChar(64)
+  deviceName   String?   @db.VarChar(80)
+  platform     String?   @db.VarChar(20)
+  createdAt    DateTime  @default(now())
+  lastUsedAt   DateTime?
+  expiresAt    DateTime
+  // set when the token was used (rotated) or the session was ended
+  revokedAt    DateTime?
+  replacedById String?   @db.VarChar(191)
+
+  @@index([userId, revokedAt])
+  @@index([familyId])
+  @@map("refresh_tokens")
+}
+
+// A phone that loses its connection mid-save sends the same create again. The app puts a random `Idempotency-Key`
+// on every create; the first answer is kept for a day and replayed for a repeat of the same request, so a retry
+// never makes a second entry. Same key with a different request is refused (422).
+model IdempotencyKey {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  key         String   @db.VarChar(100)
+  // sha256 of method + path + body
+  fingerprint String   @db.VarChar(64)
+  // PENDING while the first request runs, DONE once its answer is stored
+  state       String   @db.VarChar(10)
+  statusCode  Int?
+  response    Json?
+  createdAt   DateTime @default(now())
+
+  @@unique([userId, key])
+  @@index([createdAt])
+  @@map("idempotency_keys")
+}
+
+// A phone that may be sent notifications (an Expo push token). One row per token: signing in on a phone that
+// another person used before moves the token to the new person. The two switches are the person's own choice.
+model DeviceToken {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token         String   @unique @db.VarChar(200)
+  platform      String?  @db.VarChar(20)
+  deviceName    String?  @db.VarChar(80)
+  notifyOverdue Boolean  @default(true)
+  notifyShared  Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  lastSeenAt    DateTime @default(now())
+
+  @@index([userId])
+  @@map("device_tokens")
+}
+
+// What each person did last in a business (opened it, which table): the Home list and "continue where I was".
+model BusinessUserState {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  businessId   String
+  business     Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  lastOpenedAt DateTime @default(now())
+  lastTableId  String?  @db.VarChar(191)
+
+  @@unique([userId, businessId])
+  @@index([businessId])
+  @@map("business_user_state")
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Admin panel and support (additive; see other/guide/PLAN-ADMIN-SUPPORT.md)
+// ---------------------------------------------------------------------------------------------------------------
+
+// How long a person was active, per day and platform. Measured by the server from the gaps between their requests
+// (never from the client), so it is an estimate of active time.
+model UsageDay {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  day           DateTime @db.Date
+  platform      String   @db.VarChar(10)
+  activeSeconds Int      @default(0)
+  requests      Int      @default(0)
+  tableOpens    Int      @default(0)
+  lastRequestAt DateTime
+
+  @@unique([userId, day, platform])
+  @@index([day])
+  @@map("usage_days")
+}
+
+// Which tables a person opens and how often (filled from POST businesses/:id/opened).
+model TableOpenStat {
+  id           String    @id @default(cuid())
+  userId       String
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tableId      String
+  table        DataTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  businessId   String    @db.VarChar(191)
+  openCount    Int       @default(1)
+  lastOpenedAt DateTime  @default(now())
+
+  @@unique([userId, tableId])
+  @@index([businessId])
+  @@map("table_open_stats")
+}
+
+// The platform feed: sign-ups, sign-ins, deletions... Metadata only, never money or entry text. Purged after 180 days.
+// Person columns are snapshots so a row stays readable after the person is deleted.
+model ActivityEvent {
+  id         String   @id @default(cuid())
+  type       String   @db.VarChar(40)
+  userId     String?  @db.VarChar(191)
+  userEmail  String?  @db.VarChar(191)
+  userName   String?  @db.VarChar(120)
+  businessId String?  @db.VarChar(191)
+  platform   String?  @db.VarChar(10)
+  ipTrunc    String?  @db.VarChar(45)
+  userAgent  String?  @db.VarChar(160)
+  detail     Json?
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([userId, createdAt])
+  @@index([type, createdAt])
+  @@map("activity_events")
+}
+
+// What staff did (and what the server terminal did). Append-only: nothing in the code updates or deletes a row.
+model AdminAuditEvent {
+  id           String   @id @default(cuid())
+  actorId      String?  @db.VarChar(191)
+  actorEmail   String   @db.VarChar(191)
+  actorRole    String   @db.VarChar(20)
+  // web | cli
+  via          String   @db.VarChar(10)
+  action       String   @db.VarChar(40)
+  targetUserId String?  @db.VarChar(191)
+  targetEmail  String?  @db.VarChar(191)
+  reason       String?  @db.VarChar(200)
+  detail       Json?
+  ipTrunc      String?  @db.VarChar(45)
+  createdAt    DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([actorId, createdAt])
+  @@index([targetUserId, createdAt])
+  @@map("admin_audit_events")
+}
+
+model SupportTicket {
+  id              String         @id @default(cuid())
+  number          Int            @unique
+  userId          String?        @db.VarChar(191)
+  userEmail       String         @db.VarChar(191)
+  userName        String         @db.VarChar(120)
+  subject         String         @db.VarChar(120)
+  category        TicketCategory @default(OTHER)
+  status          TicketStatus   @default(OPEN)
+  priority        TicketPriority @default(NORMAL)
+  assignedToId    String?        @db.VarChar(191)
+  assignedToName  String?        @db.VarChar(120)
+  platform        String?        @db.VarChar(10)
+  appVersion      String?        @db.VarChar(20)
+  requestId       String?        @db.VarChar(64)
+  businessId      String?        @db.VarChar(191)
+  firstResponseAt DateTime?
+  lastMessageAt   DateTime       @default(now())
+  // USER | STAFF
+  lastMessageBy   String         @default("USER") @db.VarChar(5)
+  userUnread      Boolean        @default(false)
+  staffUnread     Boolean        @default(true)
+  rating          Int?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  closedAt        DateTime?
+
+  messages SupportMessage[]
+
+  @@index([status, lastMessageAt])
+  @@index([userId])
+  @@index([assignedToId])
+  @@map("support_tickets")
+}
+
+model SupportMessage {
+  id         String            @id @default(cuid())
+  ticketId   String
+  ticket     SupportTicket     @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  authorId   String?           @db.VarChar(191)
+  authorName String            @db.VarChar(120)
+  authorKind MessageAuthorKind
+  body       String            @db.Text
+  // a staff-only note: never returned to the person
+  internal   Boolean           @default(false)
+  createdAt  DateTime          @default(now())
+
+  @@index([ticketId, createdAt])
+  @@map("support_messages")
+}
+
+// Ready-made staff replies.
+model CannedReply {
+  id          String   @id @default(cuid())
+  title       String   @db.VarChar(60)
+  body        String   @db.Text
+  createdById String?  @db.VarChar(191)
+  createdAt   DateTime @default(now())
+
+  @@map("canned_replies")
+}
+
+// Small switches: signups_enabled, maintenance_message, announcement, support_email.
+model PlatformSetting {
+  key         String   @id @db.VarChar(60)
+  value       Json
+  updatedAt   DateTime @updatedAt
+  updatedById String?  @db.VarChar(191)
+
+  @@map("platform_settings")
+}
